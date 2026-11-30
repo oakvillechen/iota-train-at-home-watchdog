@@ -49,7 +49,7 @@ except ModuleNotFoundError:
             os.execv(alt_py, [alt_py] + sys.argv)
     raise
 
-APP_VERSION = "1.7.3"
+APP_VERSION = "1.7.4"
 from watchdog_config import LOG_DIR, CONFIG_FILE, DEFAULT_CONFIG, load_config, save_config
 TOKEN_CACHE_FILE = os.path.join(LOG_DIR, "token_history_cache.json")
 APP_NAME = "IOTA Train at Home"
@@ -573,7 +573,7 @@ class IotaWatchdogApp:
 
                     total_fwd = 0
                     total_bwd = 0
-                    max_bsr = 0
+                    latest_bsr = None
                     for t_log in today_cli_logs:
                         try:
                             t_content = content if t_log == latest_log else open(t_log, "r", encoding="utf-8", errors="ignore").read()
@@ -584,12 +584,16 @@ class IotaWatchdogApp:
                             total_bwd += len(re.findall(r"BACKWARD complete", t_content, re.IGNORECASE))
                             bsr_list = [int(x) for x in re.findall(r"Backwards since reset for miner \w+:\s*(\d+)", t_content)]
                             if bsr_list:
-                                max_bsr = max(max_bsr, max(bsr_list))
+                                latest_bsr = bsr_list[-1]
                         except Exception:
                             pass
 
-                    self.forward_count = max(total_fwd, max_bsr)
-                    self.backward_count = max(total_bwd, max_bsr)
+                    if latest_bsr is not None:
+                        self.forward_count = latest_bsr
+                        self.backward_count = latest_bsr
+                    else:
+                        self.forward_count = total_fwd
+                        self.backward_count = total_bwd
 
                     # 尾部状态解析：判定当前是排队中还是正式训练中
                     tail_content = "\n".join(lines)
@@ -872,13 +876,19 @@ class IotaWatchdogApp:
             if os.path.exists(TOKEN_CACHE_FILE):
                 try:
                     with open(TOKEN_CACHE_FILE, "r", encoding="utf-8") as cf:
-                        return json.load(cf)
+                        data = json.load(cf)
+                        if isinstance(data, dict):
+                            # v2: 自动丢弃旧版 v1.7.1 因跨 Run 计数器混写产生的脏 log_runs 缓存，保留 api_runs
+                            if data.get("v") != 2:
+                                return {"v": 2, "api_runs": data.get("api_runs", {}), "log_runs": {}}
+                            return data
                 except Exception:
                     pass
-            return {"api_runs": {}, "log_runs": {}}
+            return {"v": 2, "api_runs": {}, "log_runs": {}}
 
         def _save_token_cache(cache_obj):
             try:
+                cache_obj["v"] = 2
                 with open(TOKEN_CACHE_FILE, "w", encoding="utf-8") as cf:
                     json.dump(cache_obj, cf, ensure_ascii=False)
             except Exception:
@@ -1104,11 +1114,9 @@ class IotaWatchdogApp:
                             if isinstance(p, dict) and p.get("timestamp", 0) >= cutoff_7d
                         }
 
-                max_bsr_Today = 0
-                today_prefix = now.strftime("%Y-%m-%d")
+                latest_bsr_current_run = None
                 cur_file_run = primary_run_key
                 for lf_path in sorted(cli_logs[:6], key=lambda x: os.path.getmtime(x)):
-                    is_today_f = os.path.basename(lf_path).startswith(today_prefix)
                     with open(lf_path, "r", encoding="utf-8", errors="ignore") as lf:
                         file_lines = lf.readlines()
                     for line in file_lines:
@@ -1127,16 +1135,15 @@ class IotaWatchdogApp:
                             mts = re_ts_log.search(line)
                             if mb and mts:
                                 b_val = int(mb.group(1))
-                                if is_today_f and b_val > max_bsr_Today:
-                                    max_bsr_Today = b_val
+                                if cur_file_run == primary_run_clean:
+                                    latest_bsr_current_run = b_val
                                 ts_val = int(datetime.strptime(mts.group(1), "%Y-%m-%d %H:%M:%S").timestamp())
                                 r_dict = log_pts_by_run.setdefault(cur_file_run, {})
                                 r_dict[ts_val] = max(r_dict.get(ts_val, 0), b_val * tok_per_act)
 
-                if max_bsr_Today > self.forward_count:
-                    self.forward_count = max_bsr_Today
-                if max_bsr_Today > self.backward_count:
-                    self.backward_count = max_bsr_Today
+                if latest_bsr_current_run is not None:
+                    self.forward_count = latest_bsr_current_run
+                    self.backward_count = latest_bsr_current_run
 
                 for r_key, ts_map in log_pts_by_run.items():
                     if not ts_map:
@@ -1223,7 +1230,8 @@ class IotaWatchdogApp:
             def get_monotonic_run_tokens(pts, ts0, ts1):
                 """
                 分段单调累加计算 [ts0, ts1] 期间的有效 Token 增长量。
-                即使中途节点退队/重置导致 token_count 归零，也能准确保留重置前的历史产出与重置后的新增产出。
+                仅当 token_count 真正归零或跌至原值 10% 以下时才判定为重置后重算，
+                彻底避免本地日志与链上确认值轻微回撤（如差几个未确认 activation）或异常跳变导致的虚高放大。
                 """
                 if not pts or ts1 <= ts0:
                     return 0.0
@@ -1239,9 +1247,13 @@ class IotaWatchdogApp:
                     ov_end = min(t1, ts1)
                     frac = ((ov_end - ov_start) / (t1 - t0)) if t1 > t0 else 1.0
                     if c1 >= c0:
-                        tot_run += (c1 - c0) * frac
-                    elif c1 > 0:
-                        # 区间内发生过归零重置并重新增长到 c1
+                        delta = c1 - c0
+                        # 物理速率防御：10 秒内单步跳变超过 50 万 Tokens 必然为脏数据，忽略
+                        if (t1 - t0) <= 10 and delta > 500000:
+                            continue
+                        tot_run += delta * frac
+                    elif c0 > 0 and c1 > 0 and c1 < c0 * 0.1:
+                        # 仅当断崖式归零并重新增长到 c1 时计入重置后新增
                         tot_run += c1 * frac
                 return tot_run
 
@@ -2636,6 +2648,9 @@ class IotaWatchdogApp:
                             self.epoch_start_time = time.time()
                         self.current_epoch = f"Epoch {ep_int}"
                     if run_id:
+                        if self.current_run_id and "检测中" not in self.current_run_id and run_id != self.current_run_id:
+                            self.forward_count = 0
+                            self.backward_count = 0
                         self.current_run_id = run_id
                     self.update_miner_info_ui()
                     self.update_orchestrator_cache_ui()
@@ -2670,15 +2685,30 @@ class IotaWatchdogApp:
             if sh_m:
                 self.tokens_per_activation = int(sh_m.group(1)) * int(sh_m.group(2))
 
-        # 提取官方内置的重置后累计 Backward 次数 (消除因日志跨文件轮转导致的计数偏少)
+        # 提取官方内置的重置后累计 Backward 次数 (唯一权威计数器，直接校准 UI 计数并写入缓存)
         if "Backwards since reset for miner" in line_clean and ":" in line_clean:
             bsr_m = re.search(r"Backwards since reset for miner \w+:\s*(\d+)", line_clean)
             if bsr_m:
                 bsr_val = int(bsr_m.group(1))
-                if bsr_val > self.forward_count:
-                    self.forward_count = bsr_val
-                if bsr_val > self.backward_count:
-                    self.backward_count = bsr_val
+                self.forward_count = bsr_val
+                self.backward_count = bsr_val
+                if not getattr(self, "_replaying_initial_tail", False):
+                    try:
+                        r_k = self.current_run_id if (self.current_run_id and "检测" not in self.current_run_id) else ""
+                        if r_k and os.path.exists(TOKEN_CACHE_FILE):
+                            tok_act = getattr(self, "tokens_per_activation", 3200) or 3200
+                            with open(TOKEN_CACHE_FILE, "r", encoding="utf-8") as cf:
+                                tc_data = json.load(cf)
+                            if tc_data.get("v") == 2:
+                                l_list = tc_data.setdefault("log_runs", {}).setdefault(r_k, [])
+                                now_i = int(time.time())
+                                if not l_list or l_list[-1].get("timestamp", 0) < now_i:
+                                    l_list.append({"timestamp": now_i, "token_count": bsr_val * tok_act})
+                                    tc_data["log_runs"][r_k] = l_list[-2500:]
+                                    with open(TOKEN_CACHE_FILE, "w", encoding="utf-8") as cf:
+                                        json.dump(tc_data, cf, ensure_ascii=False)
+                    except Exception:
+                        pass
 
         # 统计 Forward / Backward (精确匹配单次计算动作，避免被 GPU memory usage / Timer Logger 重复计数 6~12 倍)
         is_fwd = bool(re.search(r"(?:Starting FORWARD pass|FORWARD complete)", line_clean, re.IGNORECASE))
@@ -2693,22 +2723,6 @@ class IotaWatchdogApp:
                     self.last_activation_epoch = self.current_epoch_num
             else:
                 self.backward_count += 1
-                # 实时将最新完成的 Backward Token 点写入持久化缓存，防止 CLI 日志高频轮转覆盖丢失
-                try:
-                    r_k = self.current_run_id if (self.current_run_id and "检测" not in self.current_run_id) else ""
-                    if r_k and os.path.exists(TOKEN_CACHE_FILE):
-                        tok_act = getattr(self, "tokens_per_activation", 3200) or 3200
-                        with open(TOKEN_CACHE_FILE, "r", encoding="utf-8") as cf:
-                            tc_data = json.load(cf)
-                        l_list = tc_data.setdefault("log_runs", {}).setdefault(r_k, [])
-                        now_i = int(time.time())
-                        if not l_list or l_list[-1].get("timestamp", 0) < now_i:
-                            l_list.append({"timestamp": now_i, "token_count": self.backward_count * tok_act})
-                            tc_data["log_runs"][r_k] = l_list[-2500:]
-                            with open(TOKEN_CACHE_FILE, "w", encoding="utf-8") as cf:
-                                json.dump(tc_data, cf, ensure_ascii=False)
-                except Exception:
-                    pass
 
             # 只要产生训练计算，必然已经脱离排队，清理排队位置
             self.last_queue_position = None
@@ -3611,6 +3625,7 @@ class IotaWatchdogApp:
         self.btn_update_now.command = None
         self.btn_update_later.pack_forget()
         self.btn_update_skip.pack_forget()
+        self.root.update_idletasks()
 
         threading.Thread(target=self._download_and_install_worker, daemon=True).start()
 
@@ -3623,13 +3638,18 @@ class IotaWatchdogApp:
 
         os.makedirs(updater.CACHE_DIR, exist_ok=True)
         dest_zip = os.path.join(updater.CACHE_DIR, f"IOTA-Watchdog-v{remote_ver}.zip")
+        last_ui_ts = [0.0]
 
         def _on_progress(pct, downloaded, total):
+            now_t = time.time()
+            if pct < 1.0 and (now_t - last_ui_ts[0]) < 0.15:
+                return
+            last_ui_ts[0] = now_t
             mb_done = downloaded / (1024 * 1024)
             mb_tot = total / (1024 * 1024) if total > 0 else 0
             pct_int = int(pct * 100)
             txt = f"⬇️ 正在下载 v{remote_ver}... {pct_int}% ({mb_done:.1f}MB / {mb_tot:.1f}MB)"
-            self.root.after(0, lambda: self.lbl_update_msg.config(text=txt))
+            self.root.after(0, lambda t=txt: self.lbl_update_msg.config(text=t))
 
         try:
             self.append_watchdog_log(f"⬇️ 开始下载更新包 v{remote_ver}...")
@@ -3647,10 +3667,11 @@ class IotaWatchdogApp:
             self.append_watchdog_log(f"📦 正在部署至 ~/Applications/IOTA-Watchdog/versions/{remote_ver} 并切换 Current 链接...")
             updater.install_and_symlink(dest_zip, remote_ver)
 
-            self.root.after(0, lambda: self._on_update_ready(remote_ver))
+            self.root.after(0, lambda rv=remote_ver: self._on_update_ready(rv))
 
         except Exception as e:
-            self.root.after(0, lambda: self._on_update_failed(str(e)))
+            err_str = str(e)
+            self.root.after(0, lambda err=err_str: self._on_update_failed(err))
 
     def _on_update_ready(self, version):
         """更新部署完毕，通知用户重启"""

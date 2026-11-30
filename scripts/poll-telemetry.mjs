@@ -93,7 +93,7 @@ function monotonicDeltaBetween(points, startMs, endMs) {
     const ovEnd = Math.min(t1, endMs);
     const frac = t1 > t0 ? (ovEnd - ovStart) / (t1 - t0) : 1;
     if (c1 >= c0) tot += (c1 - c0) * frac;
-    else if (c1 > 0) tot += c1 * frac;
+    else if (c0 > 0 && c1 > 0 && c1 < c0 * 0.1) tot += c1 * frac;
   }
   return Math.round(tot);
 }

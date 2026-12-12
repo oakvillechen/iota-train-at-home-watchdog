@@ -25,6 +25,9 @@ from datetime import datetime, timedelta
 
 import net_ssl
 import iota_process
+import iota_live
+from http.client import HTTPException
+from iota_logs import read_tail
 
 net_ssl.install_default()
 
@@ -49,7 +52,7 @@ except ModuleNotFoundError:
             os.execv(alt_py, [alt_py] + sys.argv)
     raise
 
-APP_VERSION = "1.7.4"
+APP_VERSION = "1.8.0"
 from watchdog_config import LOG_DIR, CONFIG_FILE, DEFAULT_CONFIG, load_config, save_config
 TOKEN_CACHE_FILE = os.path.join(LOG_DIR, "token_history_cache.json")
 APP_NAME = "IOTA Train at Home"
@@ -265,7 +268,7 @@ class IotaWatchdogApp:
         self.zombie_flat_hours = 0.0
         self.zombie_net_growth = 0
         self.zombie_alert_text = ""
-        self.chain_data_available = True
+        self.chain_data_available = False
         self.chain_token_count = 0
         self.chain_network_tokens = 0
         self.chain_network_growth_2h = 0
@@ -273,7 +276,9 @@ class IotaWatchdogApp:
         self.chain_num_miners = None
         self.chain_contribution_perc = None
         self.next_payout_ts = None
-        self.current_window_tokens = 0.0
+        self.current_window_tokens = None
+        self.activity_refresh = threading.Event()
+        self.activity_summary = "官方活动同步中"
 
         # v1.4.0 Orchestrator 与 Cache 状态 (P1)
         self.orchestrator_status = "检测中..."
@@ -348,6 +353,7 @@ class IotaWatchdogApp:
         self.monitor_thread.start()
         threading.Thread(target=self._cloud_sync_loop, daemon=True).start()
         threading.Thread(target=self._live_net_speed_loop, daemon=True).start()
+        threading.Thread(target=self._activity_loop, daemon=True).start()
         self.root.after(500, lambda: self.trigger_fetch_payout(manual=False))
         self.root.after(1000, self._tick_countdown)
         if self.config.get("auto_check_update", True):
@@ -443,10 +449,8 @@ class IotaWatchdogApp:
         # Card 2: 算力产出
         if hasattr(self, "lbl_kpi_compute_val"):
             self.lbl_kpi_compute_val.config(text=f"Fwd: {self.forward_count} · Bwd: {self.backward_count}")
-            chain_wan = self.chain_token_count / 10000.0 if getattr(self, "chain_token_count", 0) else 0.0
-            rank_txt = f"全网第 {self.chain_rank} 名" if getattr(self, "chain_rank", None) else "排名同步中"
             if hasattr(self, "lbl_kpi_compute_sub"):
-                self.lbl_kpi_compute_sub.config(text=f"链上: {chain_wan:,.2f}万 · {rank_txt}")
+                self.lbl_kpi_compute_sub.config(text=self.activity_summary)
 
         # Card 3: 实时网络与测速
         if hasattr(self, "lbl_kpi_net_val"):
@@ -492,6 +496,10 @@ class IotaWatchdogApp:
             try:
                 with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
+                    if self.miner_hotkey == "检测中...":
+                        nodes = set(re.findall(r"node_registry/(5[0-9A-Za-z]{47})", content))
+                        if len(nodes) == 1:
+                            self.miner_hotkey = nodes.pop()
                     lines = content.splitlines()[-200:]
                     now_ts = time.time()
 
@@ -741,9 +749,8 @@ class IotaWatchdogApp:
 
         rem_h = int(rem_sec // 3600)
         rem_m = int((rem_sec % 3600) // 60)
-        w_wan = (self.current_window_tokens / 10000.0) if hasattr(self, "current_window_tokens") else 0.0
-
-        countdown_text = f"⏳ 结算倒计时: 距离下次结算还有 {rem_h} 小时 {rem_m:02d} 分 (每天 20:00 EDT / UTC 00:00) | 本窗口增量: +{w_wan:.2f} 万 Tokens"
+        delta = "暂无采样" if self.current_window_tokens is None else f"+{self.current_window_tokens/10000:.2f} 万 Tokens"
+        countdown_text = f"⏳ 距下次结算 {rem_h} 小时 {rem_m:02d} 分  |  本周期 Token 增量: {delta}"
         def _do():
             if hasattr(self, "lbl_payout_countdown"):
                 self.lbl_payout_countdown.config(text=countdown_text)
@@ -829,7 +836,49 @@ class IotaWatchdogApp:
                 self.lbl_p2p_health.config(text=text, fg=fg_color)
         self.root.after(0, _do_update)
 
+    def _activity_loop(self):
+        while self.running:
+            self.activity_refresh.clear()
+            run = self.current_run_id
+            hotkey = self.miner_hotkey
+            ready = run and hotkey and "检测中" not in (run + hotkey)
+            summary = "等待本机节点信息"
+            text = "正在识别 Run 和矿工地址..."
+            if ready:
+                try:
+                    row, rank, total = iota_live.fetch_activity(run.replace("run-", "").replace("_", "."), hotkey)
+                    stamp = datetime.fromtimestamp(row["timestamp"]).strftime("%H:%M:%S")
+                    status = "在线" if row["is_active"] else "未活跃"
+                    summary = f"激活 {row['activation_count']:,} · 排名 {rank}/{total}"
+                    text = (f"{status}  ·  {row['run_id']}  ·  Layer {row['layer']}  ·  {stamp} 采样\n"
+                            f"激活 {row['activation_count']:,}   吞吐 {row['throughput']:,}   激活排名 {rank}/{total}")
+                except (OSError, HTTPException, ValueError) as exc:
+                    summary = "官方活动暂不可用"
+                    text = f"{summary} · 60 秒后重试\n{exc}"
+                else:
+                    try:
+                        points = iota_live.record_activity(LOG_DIR, row)
+                        hourly = iota_live.hourly_activity(points, datetime.now())
+                        labels = [f"{h:%H}时 {'--' if n is None else f'+{n:,}'}" for h, n in hourly]
+                        text += "\n每小时新增激活（-- 采样不足）\n" + "    ".join(labels[:3]) + "\n" + "    ".join(labels[3:])
+                    except (OSError, ValueError) as exc:
+                        text += f"\n活动历史不可用: {exc}"
+
+            def show(run=run, hotkey=hotkey, summary=summary, text=text):
+                if (run, hotkey) == (self.current_run_id, self.miner_hotkey):
+                    self.activity_summary = summary
+                    self.lbl_activity.config(text=text)
+                    self.lbl_kpi_compute_sub.config(text=summary)
+                else:
+                    self.activity_refresh.set()
+
+            if self.running:
+                self.root.after(0, show)
+                self.activity_refresh.wait(60 if ready else 5)
+
     def trigger_fetch_payout(self, manual=False):
+        if manual:
+            self.activity_refresh.set()
         if manual and hasattr(self, "lbl_payout_totals"):
             self.lbl_payout_totals.config(text="正在刷新官方结算数据...")
         threading.Thread(target=self._fetch_payout_worker, args=(manual,), daemon=True).start()
@@ -1061,20 +1110,13 @@ class IotaWatchdogApp:
                             best_growth_key = g_ts
                             best_active_run = r_name
 
-            # 确定矿工当前实际活跃的主 Run (优先当前正有 token 产出的 Run，其次心跳 current_run_id)
-            if self.current_run_id and "检测中" not in self.current_run_id and sorted_run_pts.get(self.current_run_id, [{}])[-1].get("token_count", 0) > 0:
+            # 历史 Token 只用于收益查询，不能覆盖本机心跳中的 Run。
+            if self.current_run_id and "检测中" not in self.current_run_id:
                 primary_run_key = self.current_run_id
             elif best_active_run:
                 primary_run_key = best_active_run
-            elif self.current_run_id and "检测中" not in self.current_run_id:
-                primary_run_key = self.current_run_id
             else:
                 primary_run_key = cand_runs[0]
-
-            if not self.current_run_id or "检测中" in self.current_run_id or (best_active_run and sorted_run_pts.get(self.current_run_id, [{}])[-1].get("token_count", 0) == 0):
-                self.current_run_id = primary_run_key
-                if hasattr(self, "lbl_run_id"):
-                    self.root.after(0, lambda r=self.current_run_id: self.lbl_run_id.config(text=f"Run: {r}"))
 
             primary_run_clean = primary_run_key.replace("run-", "").replace("_", ".")
 
@@ -1096,6 +1138,7 @@ class IotaWatchdogApp:
             except Exception:
                 pass
 
+            api_last = max((pts[-1]["timestamp"] for pts in sorted_run_pts.values()), default=0)
             # 3. 融合本地 CLI 日志中的高精度 Token 采样点 + 持久化缓存 (防止 cli.old.log 再次轮转覆盖后丢失更早小时明细)
             try:
                 re_bsr_log = re.compile(r"Backwards since reset for miner \w+:\s*(\d+)")
@@ -1188,7 +1231,7 @@ class IotaWatchdogApp:
             # 链上已确认 Ground Truth 统计所有 Run 最新官方 API 确认值
             self.chain_token_count = api_chain_token_sum
             self.chain_network_tokens = primary_pts[-1].get("network_tokens", 0) if primary_pts else 0
-            self.chain_data_available = True
+            self.chain_data_available = api_last >= now.timestamp() - 86400
 
             # 僵尸状态检测 (P0 核心需求)
             latest_token_cnt = primary_pts[-1].get("token_count", 0) if primary_pts else 0
@@ -1217,7 +1260,7 @@ class IotaWatchdogApp:
             log_fresh = bool(latest_log and os.path.exists(latest_log) and (now_ts - os.path.getmtime(latest_log) <= self.config.get("max_stale_minutes", 10) * 60))
 
             # 僵尸告警触发条件（全部满足）：进程在跑、心跳新鲜、链上 flat_hours >= 阈值、且同期全网 network_tokens 仍在增长 (> 10万)
-            if proc_running and log_fresh and flat_hours >= zombie_limit and net_growth > 100000:
+            if self.chain_data_available and proc_running and log_fresh and flat_hours >= zombie_limit and net_growth > 100000:
                 self.is_zombie = True
                 self.zombie_alert_text = (
                     f"⚠️ 疑似僵尸状态：本地运行正常，但链上已 {flat_hours:.1f} 小时无新 Token 入账（Run 正常，同期全网增长 +{net_growth/10000:.1f}万 Tokens）！\n"
@@ -1260,9 +1303,10 @@ class IotaWatchdogApp:
             def get_range_tokens(t_start, t_end):
                 ts0 = t_start.timestamp()
                 ts1 = t_end.timestamp()
-                tot = 0.0
+                tot = None
                 for pts in sorted_run_pts.values():
-                    tot += get_monotonic_run_tokens(pts, ts0, ts1)
+                    if len(pts) >= 2 and pts[-1]["timestamp"] > ts0 and pts[0]["timestamp"] < ts1:
+                        tot = (tot or 0.0) + get_monotonic_run_tokens(pts, ts0, ts1)
                 return tot
 
             # 确定前一次结算时间戳（优先从官方 next_payout_ts 推导 24h 前，或取 20:00 结算锚点）
@@ -1276,7 +1320,7 @@ class IotaWatchdogApp:
 
             # 1. 有效 Token 贡献：严格从前一次结算算起（当前周期累计贡献）
             cur_window_delta = get_range_tokens(last_settle_dt, now)
-            self.cur_cycle_tokens_str = f"{cur_window_delta/10000:.2f}万"
+            self.cur_cycle_tokens_str = "暂无采样" if cur_window_delta is None else f"{cur_window_delta/10000:.2f}万"
             self.last_6h_total_str = self.cur_cycle_tokens_str
 
             # 分段计算从前一次结算到当前各小时的明细
@@ -1292,59 +1336,40 @@ class IotaWatchdogApp:
                 h_cursor = h_start
 
             # 结构化存储最近各小时贡献 (供云端仪表盘柱状图使用)
-            recent_hourly = []
-            recent_hourly.append({
-                "range": f"{cur_hour_start.strftime('%H:00')}~{now.strftime('%H:%M')}",
-                "tokens": f"{cur_delta/10000:.2f}万",
-                "tokens_num": round(cur_delta / 10000.0, 2),
-                "is_current": True
-            })
-            for s_dt, e_dt, delta in cycle_hourly[:5]:
-                recent_hourly.append({
-                    "range": f"{s_dt.strftime('%H:00')}~{e_dt.strftime('%H:00')}",
-                    "tokens": f"{delta/10000:.2f}万",
-                    "tokens_num": round(delta / 10000.0, 2),
-                    "is_current": False
-                })
-            self.recent_hourly_tokens = recent_hourly
-
-            # 有效 Token 贡献统计（从前一次结算算起，按时间降序排列）
-            s_cur = cur_hour_start.strftime("%H:00")
-            e_cur = now.strftime("%H:%M")
-            token_lines.append(f"【⏱ 自前次结算有效贡献 (合计: {cur_window_delta/10000:.2f}万 | 进行中)】")
-            token_lines.append(f"● {s_cur} ~ {e_cur} (进行中): {cur_delta/10000:6.2f} 万 Tokens")
-
-            # 显示最近几个整点小时
-            max_show = 5
-            for s_dt, e_dt, delta in cycle_hourly[:max_show]:
-                token_lines.append(f"● {s_dt.strftime('%H:00')} ~ {e_dt.strftime('%H:00')}: {delta/10000:6.2f} 万 Tokens")
-
-            # 若周期内更早时间段有产出，聚合显示此前累计产出
-            if len(cycle_hourly) > max_show:
-                earlier_delta = sum(hd for _, _, hd in cycle_hourly[max_show:])
-                earlier_start = cycle_hourly[-1][0]
-                earlier_end = cycle_hourly[max_show][0]
-                token_lines.append(f"● {earlier_start.strftime('%m-%d %H:%M')} ~ {earlier_end.strftime('%H:%M')} (此前累计): {earlier_delta/10000:6.2f} 万 Tokens")
+            hours = [(cur_hour_start, now, cur_delta)] + cycle_hourly[:5]
+            self.recent_hourly_tokens = [
+                {"range": f"{s_dt:%H:%M}~{e_dt:%H:%M}", "tokens": f"{delta/10000:.2f}万",
+                 "tokens_num": round(delta / 10000.0, 2), "is_current": s_dt == cur_hour_start}
+                for s_dt, e_dt, delta in hours if delta is not None
+            ]
+            token_lines.append(f"本周期 Token 增量（含日志估算）: {self.cur_cycle_tokens_str}")
+            if cur_window_delta is None:
+                token_lines.append("激活次数不等于已结算 Token，收益见右栏。")
+            else:
+                for s_dt, e_dt, delta in hours:
+                    amount = "暂无采样" if delta is None else f"{delta/10000:6.2f} 万 Tokens"
+                    token_lines.append(f"● {s_dt:%H:%M} ~ {e_dt:%H:%M}: {amount}")
 
             token_lines.append("")
             # 2. 最近 3 天结算周期对比（以官方 20:00 EDT / UTC 00:00 结算为周期锚点，按日期降序）
-            token_lines.append("【📅 结算周期对比 (20:00 锚点，按日期降序)】")
+            token_lines.append("【📅 近三期 Token 统计】")
 
             price = getattr(self, "sn9_usd_price", getattr(self, "tao_usd_price", 0.0))
             for cycle_idx in range(3):
-                c_start = anchor_20pm - timedelta(days=cycle_idx)
+                c_start = last_settle_dt - timedelta(days=cycle_idx)
                 c_end = c_start + timedelta(days=1)
                 q_end = min(c_end, now)
                 c_delta = cur_window_delta if cycle_idx == 0 else get_range_tokens(c_start, q_end)
+                s_str = c_start.strftime("%m-%d %H:%M")
+                e_str = "现在" if cycle_idx == 0 else c_end.strftime("%m-%d %H:%M")
+                if c_delta is None:
+                    token_lines.append(f"● {s_str} ~ {e_str}: 暂无采样")
+                    continue
                 t_wan = c_delta / 10000.0
-
-                s_str = c_start.strftime("%m-%d 20:00")
                 if cycle_idx == 0:
-                    e_str = "今晚20:00" if now.hour < 20 else "明晚20:00"
                     status_tag = " (进行中)"
                     hint = " ✓ 正常产出中" if t_wan > 0 else " ⚠️ 暂无产出(排查连接)"
                 else:
-                    e_str = c_end.strftime("%m-%d 20:00")
                     status_tag = " (已结算)"
                     settled_amt = None
                     if amounts and timestamps:
@@ -1381,36 +1406,38 @@ class IotaWatchdogApp:
                     tok_per_act = getattr(self, "tokens_per_activation", 3200) or 3200
                     local_wan = (self.forward_count * tok_per_act) / 10000.0
                     chain_wan = self.chain_token_count / 10000.0
-                    rank_info = f"第 {self.chain_rank}/{self.chain_num_miners} 名" if self.chain_rank else "排名同步中"
-                    if self.chain_contribution_perc is not None:
-                        rank_info += f" (贡献占比 {self.chain_contribution_perc*100:.2f}%)"
-                    self.lbl_chain_metrics.config(
-                        text=f"● 链上已确认: {chain_wan:,.2f} 万 Tokens (Ground Truth)  |  本地日志估算: {local_wan:,.2f} 万 Tokens (Forward: {self.forward_count}次)  |  全网排名: {rank_info}"
-                    )
+                    stamp = datetime.fromtimestamp(api_last).strftime("%m-%d %H:%M") if api_last else "无"
+                    confirmed = f"{chain_wan:,.2f} 万" if self.chain_data_available else "暂无近期数据"
+                    self.lbl_chain_metrics.config(text=f"● 官方 Token: {confirmed}（最近采样 {stamp}）  |  本地估算: {local_wan:,.2f} 万（Forward {self.forward_count} 次）")
 
                 # 更新 Run 健康度趋势
                 if hasattr(self, "lbl_network_health"):
                     net_wan = self.chain_network_tokens / 10000.0
                     trend_tag = "✓ 增长正常" if net_growth > 0 or self.chain_network_tokens > 0 else "⚠️ 暂无增长"
-                    self.lbl_network_health.config(
-                        text=f"● Run 健康参考: {primary_run_clean} 全网累计 {net_wan:,.1f} 万 Tokens ({trend_tag}，排除全网故障)"
-                    )
+                    health = f"全网累计 {net_wan:,.1f} 万 Tokens ({trend_tag})" if self.chain_data_available else "暂无近期 Token 数据"
+                    self.lbl_network_health.config(text=f"● Run 健康参考: {primary_run_clean}  {health}")
 
                 # 更新结算倒计时与僵尸横幅 (P1 & P0)
-                self.update_countdown_ui(cur_window_delta)
+                self.current_window_tokens = cur_window_delta
+                self.update_countdown_ui()
                 self.update_zombie_banner_ui()
                 self.update_kpi_cards()
 
                 if manual:
-                    self.append_watchdog_log("📊 [收益账单] 官方结算数据、当天市值估算、链上Token与排名已刷新同步！")
+                    self.append_watchdog_log("📊 [收益账单] 已刷新结算记录，Token 数据以采样时间为准。")
 
             self.root.after(0, _update_ui)
         except Exception as e:
             self.chain_data_available = False
             self.is_zombie = False
             self.update_zombie_banner_ui()
-            if hasattr(self, "lbl_chain_metrics"):
-                self.root.after(0, lambda: self.lbl_chain_metrics.config(text="● 链上已确认: 链上数据暂不可用 (网络连接超时或节点未响应，稍后自动重试)"))
+            def show_payout_error():
+                self.lbl_chain_metrics.config(text="● Token 数据暂不可用，稍后自动重试")
+                self.lbl_daily_tokens.config(text="本周期 Token 暂不可用，官方活动独立刷新。")
+                self.lbl_payout_totals.config(text="结算数据获取失败，历史记录可能已过期")
+                self.current_window_tokens = None
+                self.update_countdown_ui()
+            self.root.after(0, show_payout_error)
             if manual:
                 self.root.after(0, lambda err=str(e): self.append_watchdog_log(f"⚠️ 刷新官方收益数据失败: {err}"))
 
@@ -2037,7 +2064,7 @@ class IotaWatchdogApp:
         self.lbl_kpi_compute_val.pack(fill=tk.X, pady=(2, 1))
         self.widgets["lbl_kpi_compute_val"] = self.lbl_kpi_compute_val
 
-        self.lbl_kpi_compute_sub = tk.Label(box_kpi2, text="链上: 0.00万 · 排名同步中", font=self.font_kpi_sub, fg="#64748b", anchor="w")
+        self.lbl_kpi_compute_sub = tk.Label(box_kpi2, text=self.activity_summary, font=self.font_kpi_sub, fg="#64748b", anchor="w")
         self.lbl_kpi_compute_sub.pack(fill=tk.X)
         self.widgets["lbl_kpi_compute_sub"] = self.lbl_kpi_compute_sub
 
@@ -2160,9 +2187,13 @@ class IotaWatchdogApp:
         left_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 4))
         self.widgets["subcard_payout_left"] = left_col
 
-        lbl_dt_title = tk.Label(left_col, text="📈 有效 Token 贡献统计 (按时间降序排列):", font=self.font_body_bold, anchor="w")
+        lbl_dt_title = tk.Label(left_col, text="📈 官方实时活动  ·  Train at Home", font=self.font_body_bold, anchor="w")
         lbl_dt_title.pack(fill=tk.X)
         self.widgets["lbl_dt_title"] = lbl_dt_title
+
+        self.lbl_activity = tk.Label(left_col, text="正在同步官方活动...", font=self.font_body_bold, justify="left", anchor="w")
+        self.lbl_activity.pack(fill=tk.X, pady=(3, 5))
+        self.widgets["lbl_payout_activity"] = self.lbl_activity
 
         self.lbl_daily_tokens = tk.Label(left_col, text="正在同步官方数据...", font=self.font_mono, justify="left", anchor="w")
         self.lbl_daily_tokens.pack(fill=tk.X, pady=(2, 0))
@@ -2186,7 +2217,7 @@ class IotaWatchdogApp:
         payout_bottom_box.pack(fill=tk.X, pady=(4, 0))
         self.widgets["subcard_payout_bottom"] = payout_bottom_box
 
-        self.lbl_payout_countdown = tk.Label(payout_bottom_box, text="⏳ 结算倒计时: 距离下次结算还有 -- 小时 -- 分 (每天 20:00 EDT / UTC 00:00) | 本窗口增量: +0.00 万 Tokens", font=self.font_body_bold, fg="#0284c7", anchor="w")
+        self.lbl_payout_countdown = tk.Label(payout_bottom_box, text="⏳ 正在同步结算周期...", font=self.font_body_bold, fg="#0284c7", anchor="w")
         self.lbl_payout_countdown.pack(fill=tk.X)
         self.widgets["lbl_payout_countdown"] = self.lbl_payout_countdown
 
@@ -2498,10 +2529,10 @@ class IotaWatchdogApp:
             return
 
         # 提取 Hotkey
-        if "hotkey" in line_clean.lower() or "5" in line_clean:
-            hk_match = re.search(r"5[0-9A-Za-z]{47}", line_clean)
+        if "node_registry/" in line_clean:
+            hk_match = re.search(r"node_registry/(5[0-9A-Za-z]{47})", line_clean)
             if hk_match:
-                found_key = hk_match.group(0)
+                found_key = hk_match.group(1)
                 if not self.miner_hotkey or self.miner_hotkey == "检测中...":
                     self.miner_hotkey = found_key
                     self.update_miner_info_ui()
@@ -2858,12 +2889,12 @@ class IotaWatchdogApp:
             try:
                 latest_log = self.get_latest_log()
                 if latest_log and os.path.exists(latest_log):
-                    with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-                        lines = [ln.strip() for ln in f.readlines()[-40:] if ln.strip()]
+                    with open(latest_log, "rb") as f:
+                        lines = [ln.strip() for ln in read_tail(f, 40) if ln.strip()]
                         if lines:
                             last_log = lines[-1]
-            except Exception:
-                pass
+            except OSError as exc:
+                self.append_watchdog_log(f"读取最新日志失败: {exc}")
         # 解析 layer, run_id, epoch
         layer = getattr(self, "current_layer", "")
         if not layer or "检测" in layer:
@@ -3312,22 +3343,17 @@ class IotaWatchdogApp:
                 if latest_log:
                     if latest_log != self.current_log_file:
                         is_first_file = (self.current_log_file is None)
+                        with open(latest_log, "rb") as f:
+                            initial_lines = read_tail(f, 300)
+                            self.log_file_pos = f.tell()
                         self.current_log_file = latest_log
+                        self._replaying_initial_tail = is_first_file
                         try:
-                            with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-                                all_lines = f.readlines()
-                                initial_lines = all_lines[-300:]
-                                self._replaying_initial_tail = is_first_file
-                                try:
-                                    for l in initial_lines:
-                                        if not self.filter_key_logs.get() or self.is_key_event(l):
-                                            self.classify_and_append(l)
-                                finally:
-                                    self._replaying_initial_tail = False
-                                self.log_file_pos = f.tell()
-                        except Exception:
+                            for line in initial_lines:
+                                if not self.filter_key_logs.get() or self.is_key_event(line):
+                                    self.classify_and_append(line)
+                        finally:
                             self._replaying_initial_tail = False
-                            self.log_file_pos = 0
 
                     if os.path.exists(self.current_log_file):
                         file_size = os.path.getsize(self.current_log_file)
@@ -3343,8 +3369,8 @@ class IotaWatchdogApp:
                                 if not self.filter_key_logs.get() or self.is_key_event(line):
                                     self.classify_and_append(line)
 
-            except Exception:
-                pass
+            except (OSError, ValueError, tk.TclError) as exc:
+                self.append_watchdog_log(f"处理实时日志失败: {exc}")
 
             time.sleep(0.8)
 
@@ -3421,10 +3447,12 @@ class IotaWatchdogApp:
                             continue
 
                 try:
-                    with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-                        lines = f.readlines()[-150:]
-                except Exception:
-                    lines = []
+                    with open(latest_log, "rb") as f:
+                        lines = read_tail(f, 150)
+                except OSError as exc:
+                    self.append_watchdog_log(f"读取监控日志失败: {exc}")
+                    time.sleep(self.config.get("check_interval_seconds", 15))
+                    continue
 
                 # 从最近日志反向扫描提取最新状态与元数据（避免因单行日志截断导致丢失）
                 latest_status = None

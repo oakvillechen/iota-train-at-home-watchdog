@@ -9,6 +9,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import iota_process
+from iota_logs import read_tail
 
 # ==================== 配置项 ====================
 LOG_DIR = os.path.expanduser("~/Library/Logs/IOTA Train at Home")
@@ -61,21 +62,17 @@ def analyze_log(log_path):
 
     # 读取日志末尾 200 行
     try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()[-200:]
-    except Exception as e:
+        with open(log_path, "rb") as f:
+            lines = read_tail(f, 200)
+    except OSError as e:
         return "READ_ERROR", str(e)
 
-    heartbeat_lines = []
     hb_pattern = re.compile(r"response:\s*({.*?status.*?})")
-    
-    for line in lines:
+    for line in reversed(lines):
         match = hb_pattern.search(line)
-        if match:
-            heartbeat_lines.append(match.group(1))
-
-    if heartbeat_lines:
-        latest_hb = heartbeat_lines[-1]
+        if not match:
+            continue
+        latest_hb = match.group(1)
         # 如果最新状态是 initializing
         if "'status': 'initializing'" in latest_hb or '"status": "initializing"' in latest_hb:
             return "INITIALIZING", latest_hb
@@ -124,6 +121,9 @@ def main():
                 restart_iota()
                 last_restart_time = current_time
                 first_init_detected_time = None
+
+            elif status in ("READ_ERROR", "NO_LOG"):
+                log(f"读取日志失败: {detail}")
 
             elif status == "INITIALIZING":
                 if first_init_detected_time is None:

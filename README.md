@@ -6,6 +6,8 @@
 
 ## ✨ Features
 
+- **官方实时活动**：每 60 秒读取 [Train at Home](https://trainathome.macrocosmos.ai/dashboard) 的 `/api/iota/miners?run_id=...`，在本机按完整 Hotkey 匹配。显示官方采样时间、激活次数、吞吐量和当前 Run 内按激活次数计算的排名（并列同名次）。最近 6 小时新增激活按后一次采样所在小时统计；首次采样、重新注册、计数回退或间隔超过 10 分钟不推算增量。活动历史单独保存在日志目录的 `dashboard_activity.json`，保留约 24 小时。激活次数不计入 Token 或收益；缺少 Token 采样时显示“暂无采样”。
+
 - 🌐 **Cyber Cluster Dashboard (P0)**: 赛博朋克风格的多机云端监控大屏。每台矿工机器自动上报状态至 GitHub 仓库，可在 GitHub Pages 网页上集中实时查看多台机器的在线状态、Layer 阶段、近 6 小时贡献、测速带宽与实时终端日志。
 - 🧟 **On-Chain Zombie State Detection (P0)**: Correlates local logs with on-chain `token_count` metrics. If local process is running and heartbeats are fresh but on-chain tokens stay flat for >2h while network tokens continue growing, triggers an amber/red warning banner with official guide links and restart advice (alert only, no auto-restart).
 - 📊 **Ground Truth vs. Local Estimate & Live Rank (P0)**: Side-by-side display of on-chain confirmed tokens (`token_count`, ground truth), local forward pass token estimations, real-time miner ranking (e.g. `141/895`), and subnet health trends.
@@ -45,6 +47,8 @@ For headless or background terminal environments:
 ```bash
 python3 iota_watchdog.py
 ```
+
+Routine heartbeat checks read backwards from the log tail (200 lines for CLI, 150 for GUI). The GUI replays up to 300 lines when opening a log, then follows new entries. Historical statistics still use earlier records.
 
 ### One-Click Deep Clean & Reset
 ```bash

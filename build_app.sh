@@ -10,7 +10,7 @@ if [ -z "$BUILD_VER" ]; then
     if [ -f "version.txt" ]; then
         BUILD_VER=$(cat version.txt | tr -d ' \n\r' | sed 's/^v//')
     else
-        BUILD_VER="1.6.0"
+        BUILD_VER="1.8.0"
     fi
 fi
 echo "$BUILD_VER" > version.txt
@@ -37,6 +37,8 @@ echo "Packaging IOTA Watchdog.app with $PY_BIN..."
     --add-data "net_ssl.py:." \
     --add-data "secret_store.py:." \
     --add-data "iota_process.py:." \
+    --add-data "iota_logs.py:." \
+    --add-data "iota_live.py:." \
     --add-data "watchdog_config.py:." \
     --hidden-import iota_cluster_sync \
     --hidden-import theme \
@@ -44,23 +46,25 @@ echo "Packaging IOTA Watchdog.app with $PY_BIN..."
     --hidden-import net_ssl \
     --hidden-import secret_store \
     --hidden-import iota_process \
+    --hidden-import iota_logs \
     --hidden-import watchdog_config \
     --hidden-import urllib.request \
     --hidden-import urllib.error \
     --hidden-import ssl \
     iota_watchdog_gui.py
 
-# 3. 注入 version.txt 及支持模块到 .app Bundle 目录
-mkdir -p "dist/IOTA Watchdog.app/Contents/Resources"
-mkdir -p "dist/IOTA Watchdog.app/Contents/MacOS"
-cp version.txt iota_cluster_sync.py updater.py theme.py net_ssl.py secret_store.py iota_process.py watchdog_config.py "dist/IOTA Watchdog.app/Contents/Resources/"
-cp version.txt iota_cluster_sync.py updater.py theme.py net_ssl.py secret_store.py iota_process.py watchdog_config.py "dist/IOTA Watchdog.app/Contents/MacOS/"
+# 3. 同步 Finder 版本后重新签名
+APP="dist/IOTA Watchdog.app"
+plutil -replace CFBundleShortVersionString -string "$BUILD_VER" "$APP/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$BUILD_VER" "$APP/Contents/Info.plist"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 # 4. 创建 Zip bundle 与 SHA256 校验和
 echo "Creating Zip bundle & SHA256 checksum..."
 rm -f IOTA-Watchdog-macOS.zip IOTA-Watchdog-macOS.zip.sha256
 cd dist
-zip -r -q ../IOTA-Watchdog-macOS.zip "IOTA Watchdog.app"
+zip -y -r -q ../IOTA-Watchdog-macOS.zip "IOTA Watchdog.app"
 cd ..
 
 # 计算 sha256 校验和 (格式: "<hash>  IOTA-Watchdog-macOS.zip")

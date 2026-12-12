@@ -33,7 +33,7 @@ def get_bundle_dir() -> str:
         return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
 
-def get_local_version(fallback: str = "1.6.0") -> str:
+def get_local_version(fallback: str = "1.8.0") -> str:
     """读取本地版本号，优先读取 bundle 内的 version.txt"""
     search_paths = [
         os.path.join(get_bundle_dir(), "version.txt"),
